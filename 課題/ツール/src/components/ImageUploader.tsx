@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
+import { hasMorePage, mergeFiles, nextOffset, PAGE_SIZE } from "@/lib/list";
+import { storageErrorMessage } from "@/lib/messages";
 import { BUCKET, publicUrlOf, supabase } from "@/lib/supabase";
-import { ACCEPT, makePath, validate } from "@/lib/upload-rules";
+import { ACCEPT, checkFile, makePath } from "@/lib/upload-rules";
 import AuthBar from "./AuthBar";
 import CopyButton from "./CopyButton";
 import Gallery from "./Gallery";
@@ -19,34 +21,64 @@ type ResultItem = {
   message?: string;
 };
 
-const LIST_LIMIT = 100;
-
 export default function ImageUploader() {
   const [session, setSession] = useState<Session | null>(null);
   const [files, setFiles] = useState<StoredFile[]>([]);
   const [listState, setListState] = useState<"loading" | "ready" | "error">("loading");
   const [listError, setListError] = useState("");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState("");
+  // 「もっと見る」を一度でも押したか（押して続きがなかったら「これ以上ありません」と出す）
+  const [pagedOnce, setPagedOnce] = useState(false);
   const [results, setResults] = useState<ResultItem[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [dropHint, setDropHint] = useState("");
   const [deleting, setDeleting] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  // 「もっと見る」の続きの位置を出すための件数（読んだ件数・その後に上げた件数・消した件数）
+  const counts = useRef({ fetched: 0, uploaded: 0, deleted: 0 });
 
-  // ---------- 一覧の取得 ----------
+  // ---------- 一覧の取得（最初の100件） ----------
   const loadList = useCallback(async () => {
     if (!supabase) return;
     const { data, error } = await supabase.storage
       .from(BUCKET)
-      .list("", { limit: LIST_LIMIT, sortBy: { column: "created_at", order: "desc" } });
+      .list("", { limit: PAGE_SIZE, offset: 0, sortBy: { column: "created_at", order: "desc" } });
 
     if (error) {
-      setListError(error.message);
+      setListError(storageErrorMessage(error));
       setListState("error");
       return;
     }
+    counts.current = { fetched: data.length, uploaded: 0, deleted: 0 };
     // フォルダのプレースホルダー（.emptyFolderPlaceholder）などは除く
     setFiles(data.filter((f) => f.id && !f.name.startsWith(".")).map((f) => ({ name: f.name })));
+    setHasMore(hasMorePage(data.length, PAGE_SIZE));
+    setMoreError("");
+    setPagedOnce(false);
     setListState("ready");
   }, []);
+
+  // ---------- 一覧の続き（もっと見る） ----------
+  async function loadMore() {
+    if (!supabase) return;
+    setLoadingMore(true);
+    setMoreError("");
+    const { data, error } = await supabase.storage
+      .from(BUCKET)
+      .list("", { limit: PAGE_SIZE, offset: nextOffset(counts.current), sortBy: { column: "created_at", order: "desc" } });
+    setLoadingMore(false);
+
+    if (error) {
+      setMoreError(storageErrorMessage(error));
+      return;
+    }
+    counts.current.fetched += data.length;
+    setPagedOnce(true);
+    setFiles((prev) => mergeFiles(prev, data.filter((f) => f.id && !f.name.startsWith(".")).map((f) => ({ name: f.name }))));
+    setHasMore(hasMorePage(data.length, PAGE_SIZE));
+  }
 
   useEffect(() => {
     if (!supabase) return;
@@ -60,6 +92,28 @@ export default function ImageUploader() {
     });
     return () => data.subscription.unsubscribe();
   }, [loadList]);
+
+  // ---------- 枠の外に落としたとき ----------
+  // 何もしないと、ブラウザが画像そのものを開いて、このページから離れてしまう
+  useEffect(() => {
+    const hasFiles = (e: globalThis.DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    const onWindowDragOver = (e: globalThis.DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const onWindowDrop = (e: globalThis.DragEvent) => {
+      if (!hasFiles(e)) return;
+      // 枠の中で受け取ったときは、枠の処理が先に preventDefault している
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      setDropHint("画像は点線の枠の中に落としてください。");
+    };
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+    };
+  }, []);
 
   function reload() {
     setListState("loading");
@@ -80,29 +134,29 @@ export default function ImageUploader() {
     }
 
     setResults([]);
+    setDropHint("");
     for (const file of selected) {
       const key = crypto.randomUUID();
+      setResults((prev) => [...prev, { key, fileName: file.name, status: "uploading" }]);
 
-      // 形式・サイズのチェック（条件外はアップロードしない）
-      const reason = validate(file);
-      if (reason) {
-        setResults((prev) => [...prev, { key, fileName: file.name, status: "error", message: reason }]);
+      // 大きさと中身の形式のチェック（条件外はアップロードしない）
+      const check = await checkFile(file);
+      if (!check.ok) {
+        updateResult(key, { status: "error", message: check.message });
         continue;
       }
 
-      setResults((prev) => [...prev, { key, fileName: file.name, status: "uploading" }]);
-      const path = makePath(file);
-      const { error } = await supabase.storage
-        .from(BUCKET)
-        .upload(path, file, { contentType: file.type });
+      const path = makePath(check.ext);
+      const { error } = await supabase.storage.from(BUCKET).upload(path, file, { contentType: check.contentType });
 
       if (error) {
-        updateResult(key, { status: "error", message: `失敗しました（${error.message}）` });
+        updateResult(key, { status: "error", message: `失敗しました。${storageErrorMessage(error)}` });
         continue;
       }
 
       updateResult(key, { status: "done", url: publicUrlOf(path) });
       // 成功したらすぐに一覧の先頭へ追加する（全件の再取得を待たない）
+      counts.current.uploaded++;
       setFiles((prev) => [{ name: path }, ...prev]);
     }
   }
@@ -125,10 +179,11 @@ export default function ImageUploader() {
     // ポリシーで許可されていないと、エラーにならず「0件削除」が返るため件数も確認する
     if (error || !data || data.length === 0) {
       alert(
-        `削除できませんでした（${error ? error.message : "権限がありません。削除用のSQLを実行したか確認してください"}）`,
+        `削除できませんでした。${error ? storageErrorMessage(error) : "権限がありません。削除用のSQLを実行したか確認してください"}`,
       );
       return;
     }
+    counts.current.deleted++;
     setFiles((prev) => prev.filter((f) => f.name !== name));
   }
 
@@ -145,9 +200,9 @@ export default function ImageUploader() {
     listState === "loading"
       ? "読み込み中…"
       : listState === "error"
-        ? `一覧の取得に失敗しました（${listError}）`
+        ? `一覧の取得に失敗しました。${listError}`
         : files.length
-          ? `${files.length} 件（新しい順・最大${LIST_LIMIT}件）`
+          ? `${files.length} 件（新しい順）`
           : "まだ画像がありません。";
 
   return (
@@ -190,6 +245,11 @@ export default function ImageUploader() {
           画像をアップロードするには、右上の「管理者ログイン」からログインしてください。
         </p>
       )}
+      {session && dropHint && (
+        <p role="status" className="mt-2 text-sm text-danger">
+          {dropHint}
+        </p>
+      )}
 
       {results.length > 0 && (
         <section className="mt-4 rounded-lg border border-line bg-card px-4 py-3">
@@ -230,6 +290,22 @@ export default function ImageUploader() {
         </div>
         <p className={`my-3 text-sm ${listState === "error" ? "text-danger" : "text-muted"}`}>{statusText}</p>
         <Gallery files={files} canDelete={Boolean(session)} deleting={deleting} onDelete={deleteFile} />
+        {listState === "ready" && hasMore && (
+          <div className="mt-4 flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={loadMore}
+              disabled={loadingMore}
+              className="rounded-md border border-line bg-card px-4 py-2 text-sm hover:border-accent hover:text-accent disabled:opacity-50"
+            >
+              {loadingMore ? "読み込み中…" : `もっと見る（次の${PAGE_SIZE}件）`}
+            </button>
+            {moreError && <p className="m-0 text-sm text-danger">{moreError}</p>}
+          </div>
+        )}
+        {listState === "ready" && !hasMore && pagedOnce && (
+          <p className="mt-4 text-center text-sm text-muted">これ以上ありません。</p>
+        )}
       </section>
     </>
   );
